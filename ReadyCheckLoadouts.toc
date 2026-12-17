@@ -1,4 +1,4 @@
-## Interface: 120100
+## Interface: 120107, 120200
 ## Title: ReadyCheck Loadouts
 ## Notes: Displays your spec, loadouts, consumables, and gear durability when a ready check fires
 ## Author: Icey2488
