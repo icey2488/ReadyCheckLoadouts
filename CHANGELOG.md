@@ -2,8 +2,16 @@
 
 ## 1.8.1
 
+### Added
+
+- New look, shared with AutoSummon and MilestoneKeys. The options, the ready check window and the consumables list now use one design, with four themes to pick from under Appearance: Ice (dark), Frost (light), High contrast, and Clear Sight (colorblind-safe). Auto, the default, uses Ice and moves to Clear Sight when the game's Colorblind Mode is on. The theme is saved for the whole account.
+- Every warning now has an icon and a word as well as a color.
+- The windows follow the game's Text Size setting.
+- Dungeon presets can be set back to None one at a time.
+
 ### Changed
 
+- The options are split into pages: Ready check, Announcements, Auto-switch and Appearance. Every setting, preset and tracked item carries over. The windows close with Escape.
 - The TOC now lists both patch 12.1.7 and patch 12.2.0, so the addon loads without the out-of-date warning on live servers today and on 12.2 when it arrives.
 - The Mythic+ preset dropdown already reads the dungeon pool from the game, so the Season 3 dungeons appear on their own. Presets saved for Season 2 dungeons move to the retired list the first time you open the addon in Season 3.
 - No 12.2 consumables have been added yet. Patch notes through the third 12.2 test build list none, and catalog entries are only added once seen in a live client. The bag scan still picks up anything you carry.

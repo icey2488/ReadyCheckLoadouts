@@ -8,6 +8,9 @@ A World of Warcraft retail addon that automatically displays your current spec, 
   - Your current spec icon and name
   - Active gear loadout (equipment set)
   - Active talent loadout
+  - Loot spec, gear durability, Death Knight runes, Rogue poisons and the consumables you track
+- Can switch to the talent loadout you picked for a Mythic or Mythic+ dungeon
+- Four themes (Ice, Frost, High contrast, Clear Sight), or Auto to follow the game's Colorblind Mode
 - Optionally announces your talent loadout in `/say` when a ready check fires
 - Configurable per-content-type: toggle the window independently for raids and dungeons
 - Closes automatically when you enter combat
@@ -18,11 +21,14 @@ Type `/rcl` to open or close the options menu.
 
 ### Options
 
-| Option | Default | Description |
-|--------|---------|-------------|
-| Show window during Raid | On | Display the loadout window when a ready check fires in a raid |
-| Show window during Dungeon | On | Display the loadout window when a ready check fires in a dungeon |
-| Output loadout in /say | On | Announce your talent loadout in /say on ready check |
+| Page | What it holds |
+|------|---------------|
+| Ready check | Where the window shows (raids, dungeons) and what is on it |
+| Announcements | What is posted to chat on a ready check, and to which channel |
+| Auto-switch | A talent loadout for each dungeon in the current Mythic+ pool |
+| Appearance | Theme, and the ready check window's scale, opacity, lock and position |
+
+`/rcl consumables` opens the list of tracked consumables.
 
 ## Installation
 
@@ -41,4 +47,4 @@ Install via the [CurseForge](https://www.curseforge.com) or [Wago](https://addon
 
 ## License
 
-MIT
+MIT. The fonts in `Libs/IcehunterTheme-1.0/Fonts` (Geist, Geist Mono and Fraunces) are under the SIL Open Font License; the license texts are next to them.

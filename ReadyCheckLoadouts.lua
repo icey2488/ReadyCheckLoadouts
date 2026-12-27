@@ -136,13 +136,6 @@ local CHANNEL_OPTIONS = {
     { value = "EMOTE",         label = "/emote" },
 }
 
-local function GetChannelLabel(value)
-    for _, ch in ipairs(CHANNEL_OPTIONS) do
-        if ch.value == value then return ch.label end
-    end
-    return "/say"
-end
-
 local function GetActiveChannel()
     local ch = settings.outputChannel or "SAY"
     if ch == "GROUP" then
@@ -164,81 +157,166 @@ local function Announce(text)
 end
 
 -- ============================================================
+-- Theme
+-- ============================================================
+-- The look is shared with icey2488's other addons (Libs/IcehunterTheme-1.0). The choice is
+-- account-wide, so every character sees the same window. Until SavedVariables load it reads as
+-- "auto"; the ADDON_LOADED handler repaints with the saved choice.
+local Theme = LibStub("IcehunterTheme-1.0")
+local skin = Theme:NewSkin("ReadyCheck Loadouts", {
+    get = function() return ReadyCheckLoadoutsAccountDB and ReadyCheckLoadoutsAccountDB.theme end,
+    set = function(choice)
+        ReadyCheckLoadoutsAccountDB = ReadyCheckLoadoutsAccountDB or {}
+        ReadyCheckLoadoutsAccountDB.theme = choice
+    end,
+})
+
+-- ============================================================
 -- Main Display Frame
 -- ============================================================
-local frame = CreateFrame("Frame", "RCLMainFrame", UIParent, "BackdropTemplate")
-frame:SetSize(420, 150)
-frame:SetPoint("CENTER")
-frame:SetMovable(true)
-frame:EnableMouse(true)
-frame:RegisterForDrag("LeftButton")
-frame:SetClampedToScreen(true)
+local FRAME_WIDTH = 420
+local ROW_GAP     = 6
+
+local frame = skin:CreatePanel({
+    name = "RCLMainFrame", eyebrow = "Ready check", title = "Your loadouts",
+    width = FRAME_WIDTH, height = 150,
+    onMoved = function(self)
+        local point, _, relPoint, x, y = self:GetPoint()
+        settings.framePoint = { point = point, relPoint = relPoint, x = x, y = y }
+    end,
+})
 frame:SetScript("OnDragStart", function(self)
     if not settings.lockFrame then self:StartMoving() end
 end)
-frame:SetScript("OnDragStop", function(self)
-    self:StopMovingOrSizing()
-    local point, _, relPoint, x, y = self:GetPoint()
-    settings.framePoint = { point = point, relPoint = relPoint, x = x, y = y }
-end)
-frame:SetFrameStrata("HIGH")
-frame:Hide()
-
-frame:SetBackdrop({
-    bgFile   = "Interface/DialogFrame/UI-DialogBox-Background",
-    edgeFile = "Interface/DialogFrame/UI-DialogBox-Border",
-    tile     = true, tileSize = 32, edgeSize = 32,
-    insets   = { left = 11, right = 12, top = 12, bottom = 11 },
-})
-
-local titleBar = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
-titleBar:SetPoint("TOP", frame, "TOP", 0, -18)
-titleBar:SetText("Ready Check: Your Loadouts")
 
 local specIcon = frame:CreateTexture(nil, "ARTWORK")
 specIcon:SetSize(40, 40)
-specIcon:SetPoint("TOPLEFT", frame, "TOPLEFT", 22, -56)
+specIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)   -- trims the icon's built-in border
 
-local specLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-specLabel:SetPoint("TOPLEFT", specIcon, "TOPRIGHT", 10, 0)
+local specLabel = skin:Text(frame, "title", "text")
+local talentLabel = skin:Text(frame, "body", "text")
 
-local gearLoadoutLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-gearLoadoutLabel:SetTextColor(0.8, 0.8, 0.8)
-gearLoadoutLabel:SetPoint("TOPLEFT", specLabel, "BOTTOMLEFT", 0, -5)
+-- Badge plus words under the talent line: wrong loadout, or what auto-switch did.
+local noticeBadge = skin:CreateBadge(frame, 18)
+local noticeLabel = skin:Text(frame, "strong", "text")
 
-local talentLoadoutLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-talentLoadoutLabel:SetTextColor(0.8, 0.8, 0.8)
-talentLoadoutLabel:SetPoint("TOPLEFT", gearLoadoutLabel, "BOTTOMLEFT", 0, -2)
+-- The rows under the spec. Each is a muted name, an optional status badge and a value, so a
+-- problem always shows an icon and a word as well as a color.
+local rows, rowOrder = {}, {}
+local function CreateRow(key)
+    local row = { label = skin:Text(frame, "body", "textMuted"), badge = skin:CreateBadge(frame, 16), value = skin:Text(frame, "body", "text") }
+    rows[key] = row
+    rowOrder[#rowOrder + 1] = row
+    -- status is "good", "warn", "bad" or nil for a plain row; value nil hides the row.
+    function row:Set(label, value, status)
+        self.shown, self.status = value ~= nil, status
+        if value ~= nil then
+            self.label:SetText(label)
+            self.value:SetText(value)
+            if status then self.badge:SetStatus(status) end
+        end
+    end
+    return row
+end
+CreateRow("gear")
+CreateRow("lootSpec")
+CreateRow("durability")
+CreateRow("mainHand")
+CreateRow("offHand")
+CreateRow("lethal")
+CreateRow("nonlethal")
 
-local lootSpecLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-lootSpecLabel:SetTextColor(0.8, 0.8, 0.8)
-lootSpecLabel:SetPoint("TOPLEFT", talentLoadoutLabel, "BOTTOMLEFT", 0, -2)
-lootSpecLabel:Hide()
+local consumablesHeader = skin:Text(frame, "eyebrow", "textMuted")
+consumablesHeader:SetText("CONSUMABLES")
+local consumableRows = {}      -- pooled; grown on demand
+local consumablesShown = 0
 
-local durabilityLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-durabilityLabel:SetTextColor(0.8, 0.8, 0.8)
-durabilityLabel:SetPoint("TOPLEFT", lootSpecLabel, "BOTTOMLEFT", 0, -2)
-durabilityLabel:Hide()
+local function AcquireConsumableRow(i)
+    local row = consumableRows[i]
+    if not row then
+        row = { badge = skin:CreateBadge(frame, 16), name = skin:Text(frame, "body", "text"), count = skin:Text(frame, "body", "text", "RIGHT") }
+        row.name:SetWordWrap(false)
+        consumableRows[i] = row
+    end
+    return row
+end
 
-local runeLoadoutLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-runeLoadoutLabel:SetTextColor(0.8, 0.8, 0.8)
-runeLoadoutLabel:SetPoint("TOPLEFT", durabilityLabel, "BOTTOMLEFT", 0, -15)
-runeLoadoutLabel:Hide()
+-- Stacks whatever is showing and sizes the window to fit, at any text size.
+local function LayoutLoadoutWindow()
+    local left, right = 20, 20
+    local width = math.floor(FRAME_WIDTH * math.max(1, (Theme:TextScale() + 1) / 2))
+    frame:SetWidth(width)
+    local y = frame.LayoutHead() + 16
 
-local poisonLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-poisonLabel:SetTextColor(0.8, 0.8, 0.8)
-poisonLabel:SetPoint("TOPLEFT", runeLoadoutLabel, "BOTTOMLEFT", 0, -15)
-poisonLabel:Hide()
+    specIcon:ClearAllPoints()
+    specIcon:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -y)
+    local textLeft = left + 40 + 12
+    specLabel:ClearAllPoints()
+    specLabel:SetPoint("TOPLEFT", frame, "TOPLEFT", textLeft, -y)
+    specLabel:SetWidth(width - textLeft - right)
+    talentLabel:ClearAllPoints()
+    talentLabel:SetPoint("TOPLEFT", specLabel, "BOTTOMLEFT", 0, -3)
+    talentLabel:SetWidth(width - textLeft - right)
+    local headHeight = specLabel:GetStringHeight() + 3 + talentLabel:GetStringHeight()
+    noticeBadge:SetShown(noticeLabel.shown or false)
+    noticeLabel:SetShown(noticeLabel.shown or false)
+    if noticeLabel.shown then
+        noticeBadge:ClearAllPoints()
+        noticeBadge:SetPoint("TOPLEFT", frame, "TOPLEFT", textLeft, -(y + headHeight + 6))
+        noticeLabel:ClearAllPoints()
+        noticeLabel:SetPoint("TOPLEFT", noticeBadge, "TOPRIGHT", 7, -1)
+        noticeLabel:SetWidth(width - textLeft - right - 25)
+        headHeight = headHeight + 6 + math.max(18, noticeLabel:GetStringHeight() + 1)
+    end
+    y = y + math.max(40, headHeight) + 14
 
-local consumablesLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-consumablesLabel:SetTextColor(0.8, 0.8, 0.8)
-consumablesLabel:SetPoint("TOPLEFT", poisonLabel, "BOTTOMLEFT", 0, -15)
-consumablesLabel:SetJustifyH("LEFT")
-consumablesLabel:Hide()
+    local labelWidth = 0
+    for _, row in ipairs(rowOrder) do
+        if row.shown then labelWidth = math.max(labelWidth, row.label:GetUnboundedStringWidth()) end
+    end
+    local valueLeft = left + math.ceil(labelWidth) + 16 + 24
+    for _, row in ipairs(rowOrder) do
+        row.label:SetShown(row.shown)
+        row.value:SetShown(row.shown)
+        row.badge:SetShown(row.shown and row.status ~= nil)
+        if row.shown then
+            row.label:ClearAllPoints()
+            row.label:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -y)
+            row.badge:ClearAllPoints()
+            row.badge:SetPoint("LEFT", row.label, "LEFT", valueLeft - left - 24, 0)
+            row.value:ClearAllPoints()
+            row.value:SetPoint("TOPLEFT", frame, "TOPLEFT", valueLeft, -y)
+            row.value:SetWidth(width - valueLeft - right)
+            y = y + math.ceil(math.max(16, row.value:GetStringHeight())) + ROW_GAP
+        end
+    end
 
-local closeBtn = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
-closeBtn:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -4, -4)
-closeBtn:SetScript("OnClick", function() frame:Hide() end)
+    consumablesHeader:SetShown(consumablesShown > 0)
+    if consumablesShown > 0 then
+        y = y + 8
+        consumablesHeader:ClearAllPoints()
+        consumablesHeader:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -y)
+        y = y + math.ceil(consumablesHeader:GetStringHeight()) + 8
+    end
+    for i, row in ipairs(consumableRows) do
+        local shown = i <= consumablesShown
+        row.badge:SetShown(shown)
+        row.name:SetShown(shown)
+        row.count:SetShown(shown)
+        if shown then
+            row.badge:ClearAllPoints()
+            row.badge:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -y)
+            row.count:ClearAllPoints()
+            row.count:SetPoint("RIGHT", row.badge, "LEFT", width - right - left, 0)
+            row.name:ClearAllPoints()
+            row.name:SetPoint("LEFT", row.badge, "RIGHT", 8, 0)
+            row.name:SetPoint("RIGHT", row.count, "LEFT", -8, 0)
+            y = y + math.ceil(math.max(16, row.count:GetStringHeight())) + ROW_GAP
+        end
+    end
+
+    frame:SetHeight(y - ROW_GAP + 18)
+end
 
 -- Apply scale/opacity/position from saved settings. Called after LoadSettings()
 -- because the frame is created at file-parse time before SavedVariables exist.
@@ -259,22 +337,8 @@ local function ResetFramePosition()
 end
 
 -- ============================================================
--- Tooltip Helpers & API Scanners
+-- API Scanners
 -- ============================================================
-local function AddSimpleTooltip(uiFrame, title, description)
-    uiFrame:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText(title, 1, 0.82, 0)
-        if description then
-            GameTooltip:AddLine(description, 1, 1, 1, true)
-        end
-        GameTooltip:Show()
-    end)
-    uiFrame:SetScript("OnLeave", function()
-        GameTooltip:Hide()
-    end)
-end
-
 local function GetWeaponEnchantText(slotID)
     local tooltipData = C_TooltipInfo.GetInventoryItem("player", slotID)
     if tooltipData then
@@ -336,26 +400,30 @@ local function GetGearDurability()
     return (totalCur / totalMax) * 100, minPct
 end
 
-local function DurabilityColor(pct)
+local function DurabilityStatus(pct)
     if pct > 75 then
-        return "|cff00ff00"
+        return "good"
     elseif pct > 25 then
-        return "|cffffff00"
+        return "warn"
     else
-        return "|cffff0000"
+        return "bad"
     end
 end
 
--- Returns the formatted durability label text, or nil if the character has no durable items.
--- Centralised so both ShowLoadoutWindow and the live-refresh event handler stay in sync.
-local function BuildDurabilityText()
+-- Fills the durability row and returns the plain line for chat, or nil if the character has no
+-- durable items. Centralised so both ShowLoadoutWindow and the live-refresh event handler stay in
+-- sync. The badge follows the lowest item, since one broken piece is what matters on a pull.
+local function UpdateDurabilityRow()
     local avgPct, lowPct = GetGearDurability()
-    if not avgPct then return nil end
-    return string.format(
-        "Durability: %s%d%%|r (lowest: %s%d%%|r)",
-        DurabilityColor(avgPct), math.floor(avgPct + 0.5),
-        DurabilityColor(lowPct), math.floor(lowPct + 0.5)
-    )
+    if not avgPct then
+        rows.durability:Set("Durability", nil)
+        return nil
+    end
+    local avg, low = math.floor(avgPct + 0.5), math.floor(lowPct + 0.5)
+    local status = DurabilityStatus(lowPct)
+    rows.durability:Set("Durability", string.format("%s average, %s lowest",
+        skin:Wrap(DurabilityStatus(avgPct), avg .. "%"), skin:Wrap(status, low .. "%")), status)
+    return string.format("Durability: %d%% (lowest: %d%%)", avg, low)
 end
 
 -- ============================================================
@@ -389,7 +457,9 @@ local function GetLoadoutInfo()
     return specName, specIconID, gearName, talentName, specID
 end
 
-local BuildConsumablesText
+-- Assigned below the consumable engine, which it reads.
+local UpdateConsumableRows
+
 -- ============================================================
 -- Rogue Weapon Poisons
 -- ============================================================
@@ -421,137 +491,114 @@ local function GetActivePoison(spellIDs)
     return nil, known
 end
 
--- Returns the formatted poison line for the ready check window, or nil when the
--- player knows no poisons at all (nothing worth warning about).
-local function BuildPoisonText()
-    local lethalName, lethalKnown       = GetActivePoison(LETHAL_POISON_IDS)
-    local nonlethalName, nonlethalKnown = GetActivePoison(NONLETHAL_POISON_IDS)
-    if not lethalKnown and not nonlethalKnown then return nil end
-
-    local missing = "|cffff0000Missing!|r"
-    if lethalKnown and nonlethalKnown then
-        return "Poisons: " .. (lethalName or missing) .. " / " .. (nonlethalName or missing)
-    end
-    return "Poison: " .. (lethalName or nonlethalName or missing)
-end
-
-local function ShowLoadoutWindow(overrideWarningText, cachedDiffID, cachedInstID)
-    local specName, specIconID, gearName, talentName, specID = GetLoadoutInfo()
-
-    local diffID, instID = cachedDiffID, cachedInstID
-    if not diffID then
-        local _, _, d, _, _, _, _, i = GetInstanceInfo()
-        diffID, instID = d, i
-    end
-    local isMythic = IsMythicDifficulty(diffID)
-    local presetID = settings.dungeonPresets[instID]
-
-    local warningText = overrideWarningText or ""
-    local intendedTalentName = talentName
-
-    if isMythic and presetID and warningText == "" and specID then
-        local currentID = C_ClassTalents.GetLastSelectedSavedConfigID(specID)
-        if currentID ~= presetID then
-            local pInfo = C_Traits.GetConfigInfo(presetID)
-            local pName = pInfo and pInfo.name or "Unknown"
-            warningText = "\n|cffff0000[WRONG LOADOUT! Need: " .. pName .. "]|r"
+-- Fills the poison rows. A category the character does not know hides itself, so builds
+-- without a non-lethal poison are never nagged.
+local function UpdatePoisonRows(show)
+    local function Fill(row, label, spellIDs)
+        local name, known
+        if show then name, known = GetActivePoison(spellIDs) end
+        if known then
+            row:Set(label, name or skin:Wrap("bad", "Missing"), name and "good" or "bad")
+        else
+            row:Set(label, nil)
         end
     end
+    Fill(rows.lethal, "Lethal poison", LETHAL_POISON_IDS)
+    Fill(rows.nonlethal, "Non-lethal poison", NONLETHAL_POISON_IDS)
+end
 
-    if overrideWarningText and overrideWarningText ~= "" then
-        local switchedName = overrideWarningText:match("%[Auto%-Switched to: (.-)%]")
-        if switchedName then intendedTalentName = switchedName end
+-- Fills the rune rows (Death Knights only) and returns the plain line for chat.
+-- GetWeaponEnchantText returns nil when no permanent enchant is found, and its return value both
+-- detects and names the rune; GetWeaponEnchantInfo() is intentionally not used here because it
+-- only reports temporary enchants.
+local function UpdateRuneRows(show)
+    rows.mainHand:Set("Rune", nil)
+    rows.offHand:Set("Rune", nil)
+    if not show then return "" end
+
+    local function Fill(row, label, rune)
+        row:Set(label, rune or skin:Wrap("bad", "Missing"), rune and "good" or "bad")
+        return rune or "Missing!"
+    end
+    if GetInventoryItemID("player", 17) then
+        local mainHand = Fill(rows.mainHand, "Main hand rune", GetWeaponEnchantText(16))
+        local offHand  = Fill(rows.offHand, "Off hand rune", GetWeaponEnchantText(17))
+        return "Runes: " .. mainHand .. " / " .. offHand
+    end
+    return "Rune: " .. Fill(rows.mainHand, "Rune", GetWeaponEnchantText(16))
+end
+
+local function SetNotice(status, text)
+    noticeLabel.shown = text ~= nil
+    if text then
+        noticeBadge:SetStatus(status)
+        noticeLabel:SetText(text)
+    end
+end
+
+-- Re-reads the rows that can change while the window is open, without announcing anything.
+local lastSwitch, lastDiffID, lastInstID
+local function UpdateLoadoutWindow()
+    local specName, specIconID, gearName, talentName, specID = GetLoadoutInfo()
+
+    local presetID = settings.dungeonPresets[lastInstID]
+    if lastSwitch then
+        SetNotice(lastSwitch.ok and "good" or "bad", lastSwitch.text)
+    elseif IsMythicDifficulty(lastDiffID) and presetID and specID
+        and C_ClassTalents.GetLastSelectedSavedConfigID(specID) ~= presetID then
+        local pInfo = C_Traits.GetConfigInfo(presetID)
+        SetNotice("bad", "Wrong loadout. Need: " .. (pInfo and pInfo.name or "Unknown"))
+    else
+        SetNotice(nil)
     end
 
     if specIconID then specIcon:SetTexture(specIconID) end
     specLabel:SetText(specName)
-    gearLoadoutLabel:SetText("Gear: " .. gearName)
-    talentLoadoutLabel:SetText("Talents: " .. talentName .. warningText)
+    talentLabel:SetText(skin:Wrap("textMuted", "Talents: ") .. talentName)
+    rows.gear:Set("Gear", gearName)
+    rows.lootSpec:Set("Loot spec", settings.showLootSpec and GetLootSpecText() or nil)
 
-    local frameHeight = 150
-
-    if settings.showLootSpec then
-        lootSpecLabel:SetText("Loot Spec: " .. GetLootSpecText())
-        lootSpecLabel:Show()
-        frameHeight = frameHeight + 20
-    else
-        lootSpecLabel:Hide()
-    end
-
-    local durabilityTextOutput = ""
+    local durabilityLine
     if settings.showDurability then
-        durabilityTextOutput = BuildDurabilityText() or ""
-        if durabilityTextOutput ~= "" then
-            durabilityLabel:SetText(durabilityTextOutput)
-            durabilityLabel:Show()
-            frameHeight = frameHeight + 20
-        else
-            durabilityLabel:Hide()
-        end
+        durabilityLine = UpdateDurabilityRow()
     else
-        durabilityLabel:Hide()
+        rows.durability:Set("Durability", nil)
     end
 
-    local runeTextOutput = ""
     local _, classFilename = UnitClass("player")
-    if classFilename == "DEATHKNIGHT" then
-        -- GetWeaponEnchantText returns nil when no permanent enchant is found.
-        -- We use its return value to both detect and name the rune; GetWeaponEnchantInfo()
-        -- is intentionally not used here because it only reports temporary enchants.
-        local mhRuneName = GetWeaponEnchantText(16)
-        local mhRune = mhRuneName or "|cffff0000Missing!|r"
-        if GetInventoryItemID("player", 17) then
-            local ohRuneName = GetWeaponEnchantText(17)
-            local ohRune = ohRuneName or "|cffff0000Missing!|r"
-            runeTextOutput = "Runes: " .. mhRune .. " / " .. ohRune
-        else
-            runeTextOutput = "Rune: " .. mhRune
-        end
-        runeLoadoutLabel:SetText(runeTextOutput)
-        runeLoadoutLabel:Show()
-        frameHeight = frameHeight + 20
-    else
-        runeLoadoutLabel:Hide()
+    local runeLine = UpdateRuneRows(classFilename == "DEATHKNIGHT")
+    UpdatePoisonRows(settings.showPoisons and classFilename == "ROGUE")
+    UpdateConsumableRows()
+    LayoutLoadoutWindow()
+
+    return talentName, durabilityLine or "", runeLine
+end
+
+-- Colors inside the text come from the theme, so rebuild the open window when it changes.
+skin:OnChange(function()
+    if frame:IsShown() then UpdateLoadoutWindow() end
+end)
+
+-- switched is nil, or { ok = bool, name = loadout, text = what happened } from auto-switch.
+local function ShowLoadoutWindow(switched, cachedDiffID, cachedInstID)
+    lastSwitch, lastDiffID, lastInstID = switched, cachedDiffID, cachedInstID
+    if not lastDiffID then
+        local _, _, d, _, _, _, _, i = GetInstanceInfo()
+        lastDiffID, lastInstID = d, i
     end
 
-    if settings.showPoisons and classFilename == "ROGUE" then
-        local poisonText = BuildPoisonText()
-        if poisonText then
-            poisonLabel:SetText(poisonText)
-            poisonLabel:Show()
-            frameHeight = frameHeight + 20
-        else
-            poisonLabel:Hide()
-        end
-    else
-        poisonLabel:Hide()
-    end
-
-    if settings.showConsumables then
-        local consumablesText = BuildConsumablesText()
-        if consumablesText then
-            consumablesLabel:SetText(consumablesText)
-            consumablesLabel:Show()
-            frameHeight = frameHeight + consumablesLabel:GetStringHeight() + 27
-        else
-            consumablesLabel:Hide()
-        end
-    else
-        consumablesLabel:Hide()
-    end
-
-    frame:SetHeight(frameHeight)
+    local talentName, durabilityLine, runeLine = UpdateLoadoutWindow()
 
     if settings.sayLoadout then
-        Announce("Talents: " .. intendedTalentName)
+        Announce("Talents: " .. (switched and switched.ok and switched.name or talentName))
     end
 
-    if settings.sayDurability and durabilityTextOutput ~= "" then
-        Announce(durabilityTextOutput)
+    if settings.sayDurability and durabilityLine ~= "" then
+        Announce(durabilityLine)
     end
 
-    if settings.sayRunes and classFilename == "DEATHKNIGHT" and runeTextOutput ~= "" then
-        Announce(runeTextOutput)
+    if settings.sayRunes and runeLine ~= "" then
+        Announce(runeLine)
     end
 
     -- (Phase 4: announce low consumables here, gated on settings.sayConsumables)
@@ -560,344 +607,191 @@ local function ShowLoadoutWindow(overrideWarningText, cachedDiffID, cachedInstID
 end
 
 -- ============================================================
--- Options Frame (lazy-built on first /rcl)
+-- Options Window (lazy-built on first /rcl)
 -- ============================================================
 local optionsFrame
-local raidCheckbox, dungeonCheckbox, sayCheckbox, sayRunesCheckbox, lootSpecCheckbox, autoCheckbox
-local durabilityCheckbox, sayDurabilityCheckbox, lockFrameCheckbox, consumablesCheckbox, consumablesLowCheckbox
-local poisonCheckbox
-local scaleSlider, opacitySlider, channelDropdown
 
-local function UpdateChannelDropdownText()
-    if channelDropdown then
-        channelDropdown:SetText(GetChannelLabel(settings.outputChannel))
-    end
+-- Forward declarations for the Tracked Consumables manager (Phase 2 UI). The options page and the
+-- /rcl handler need these names in scope, but the actual bodies live AFTER the consumable engine
+-- (they call ConsumableName/ConsumableCount/ConsumableStatus/UntrackConsumable, which aren't
+-- lexically visible until then). Declared here, assigned later.
+local EnsureConsumablesFrame, UpdateConsumablesDisplay
+
+local function OpenConsumables()
+    EnsureConsumablesFrame()
+    UpdateConsumablesDisplay()
+    RCLConsumablesFrame:Show()
 end
 
--- Forward declarations for the Tracked Consumables manager (Phase 2 UI). The button created in
--- EnsureOptionsFrame below and the /rcl handler need these names in scope, but the actual bodies
--- live AFTER the consumable engine (they call ConsumableName/ConsumableCount/ConsumableColor/
--- UntrackConsumable, which aren't lexically visible until then). Declared here, assigned later.
-local EnsureConsumablesFrame, UpdateConsumablesDisplay
+-- One on/off row bound to a key in settings.
+local function Toggle(page, key, label, help, disabled)
+    page:Switch({
+        label = label, help = help, disabled = disabled,
+        get = function() return settings[key] end,
+        set = function(on) settings[key] = on end,
+    })
+end
+
+local function BuildReadyCheckPage(page)
+    page:Section("When to show the window")
+    Toggle(page, "showInRaid", "In raids", "Shows your loadouts when a ready check fires inside a raid.")
+    Toggle(page, "showInDungeon", "In dungeons", "Shows your loadouts when a ready check fires inside a dungeon.")
+
+    page:Section("What to show on it")
+    Toggle(page, "showLootSpec", "Loot specialization", "Reads \"Active Spec\" when you haven't set a separate loot spec.")
+    Toggle(page, "showDurability", "Gear durability", "Your average, and the lowest single item.")
+    Toggle(page, "showPoisons", "Missing poisons (Rogue only)", "Your lethal and non-lethal poisons, with a warning when one is missing. Other classes never see it.")
+    Toggle(page, "showConsumables", "Tracked consumables", "The items you track and how many you carry.")
+    Toggle(page, "consumablesLowOnly", "Only list low or missing consumables", "Hides the ones you have enough of.",
+        function() return not settings.showConsumables end)
+    page:Buttons({ { text = "Manage consumables...", onClick = OpenConsumables } })
+end
+
+local function BuildAnnouncementsPage(page)
+    page:Section("Post to chat on a ready check")
+    Toggle(page, "sayLoadout", "Talent loadout", "Tells your group which talent loadout you're using.")
+    Toggle(page, "sayRunes", "Runes (Death Knight only)", "Your active Runeforge enchants.")
+    Toggle(page, "sayDurability", "Gear durability", "Your average durability, and the lowest single item.")
+
+    page:Section("Where to post")
+    page:Choice({
+        label = "Chat channel", name = "RCLChannelDropdown", width = 160,
+        help = "Smart picks /instance, /raid or /party from your current group, and /say when you're alone.",
+        options = CHANNEL_OPTIONS,
+        get = function() return settings.outputChannel end,
+        set = function(value) settings.outputChannel = value end,
+    })
+end
+
+local function BuildAutoSwitchPage(page)
+    page:Section("Mythic+")
+    Toggle(page, "autoSwitch", "Switch talents on a ready check", "Changes to the loadout you picked below for the Mythic or Mythic+ dungeon you're in.")
+
+    page:Section("Loadout for each dungeon")
+
+    -- The dungeon pool and the saved loadouts are read each time the page refreshes, so a new
+    -- season or a spec change shows up without a reload.
+    local dungeons, configs, problem = {}, {}, nil
+    local dungeonRows = {}
+    local message = page:Text(function() return problem or "" end)
+    message.hidden = function() return problem == nil end
+
+    local function PresetName(dungeon)
+        local configID = dungeon and settings.dungeonPresets[dungeon.id]
+        if not configID then return "None" end
+        local info = C_Traits.GetConfigInfo(configID)
+        return info and info.name or "Unknown"
+    end
+
+    local function AddDungeonRow(i)
+        dungeonRows[i] = page:Control({
+            label = "", controls = { function(card)
+                return skin:CreateDropdown(card, {
+                    width = 190,
+                    text = function() return PresetName(dungeons[i]) end,
+                    menu = function(menu)
+                        local dungeon = dungeons[i]
+                        if not dungeon then return end
+                        menu:Radio("None",
+                            function() return settings.dungeonPresets[dungeon.id] == nil end,
+                            function() settings.dungeonPresets[dungeon.id] = nil end)
+                        if #configs == 0 then menu:Title("No saved loadouts") end
+                        for _, configID in ipairs(configs) do
+                            local info = C_Traits.GetConfigInfo(configID)
+                            menu:Radio(info and info.name or "Unnamed",
+                                function() return settings.dungeonPresets[dungeon.id] == configID end,
+                                function() settings.dungeonPresets[dungeon.id] = configID end)
+                        end
+                    end,
+                })
+            end },
+        })
+        dungeonRows[i].hidden = function() return problem ~= nil or dungeons[i] == nil end
+        dungeonRows[i].gap = 4
+    end
+
+    function page.BeforeRefresh()
+        local specIndex = C_SpecializationInfo.GetSpecialization()
+        dungeons = GetSeasonalDungeons()
+        RetireStalePresets(dungeons)
+        problem, configs = nil, {}
+        if not specIndex then
+            problem = "Pick a specialization to choose loadouts."
+        elseif #dungeons == 0 then
+            problem = "The game hasn't sent this season's dungeon list yet. Close this window and open it again in a moment."
+        else
+            configs = C_ClassTalents.GetConfigIDsBySpecID((C_SpecializationInfo.GetSpecializationInfo(specIndex))) or {}
+        end
+        for i = #dungeonRows + 1, #dungeons do AddDungeonRow(i) end
+        for i, row in ipairs(dungeonRows) do
+            if dungeons[i] then row.frame.label:SetText(dungeons[i].name) end
+        end
+    end
+
+    page:Buttons({ {
+        text = "Clear all presets",
+        onClick = function()
+            wipe(settings.dungeonPresets)
+            if settings.retiredDungeonPresets then wipe(settings.retiredDungeonPresets) end
+            print("|cff00ccff[RCL]|r All dungeon presets cleared.")
+            page:Refresh()
+        end,
+    } })
+    page:PinLast()
+end
+
+local function BuildAppearancePage(page)
+    page:ThemePicker()
+
+    page:Section("Ready check window")
+    page:Slider({
+        label = "Scale", help = "1.00 is the normal size.", min = 0.5, max = 2.0, step = 0.05,
+        format = function(v) return string.format("%.2f", v) end,
+        get = function() return settings.frameScale or 1.0 end,
+        set = function(v)
+            settings.frameScale = v
+            frame:SetScale(v)
+        end,
+    })
+    page:Slider({
+        label = "Opacity", help = "100% is fully solid.", min = 0.1, max = 1.0, step = 0.05,
+        format = function(v) return string.format("%d%%", math.floor(v * 100 + 0.5)) end,
+        get = function() return settings.frameOpacity or 1.0 end,
+        set = function(v)
+            settings.frameOpacity = v
+            frame:SetAlpha(v)
+        end,
+    })
+    Toggle(page, "lockFrame", "Lock position", "Stops the ready check window from being dragged.")
+    page:Buttons({ {
+        text = "Reset position",
+        onClick = function()
+            ResetFramePosition()
+            print("|cff00ccff[RCL]|r Frame position reset to center.")
+        end,
+    } })
+end
 
 local function EnsureOptionsFrame()
     if optionsFrame then return end
-    optionsFrame = CreateFrame("Frame", "RCLOptionsFrame", UIParent, "BackdropTemplate")
-    optionsFrame:SetSize(580, 552)
-    optionsFrame:SetPoint("CENTER")
-    optionsFrame:SetMovable(true)
-    optionsFrame:EnableMouse(true)
-    optionsFrame:RegisterForDrag("LeftButton")
-    optionsFrame:SetScript("OnDragStart", optionsFrame.StartMoving)
-    optionsFrame:SetScript("OnDragStop", optionsFrame.StopMovingOrSizing)
-    optionsFrame:SetClampedToScreen(true)
-    optionsFrame:SetBackdrop({
-        bgFile   = "Interface/DialogFrame/UI-DialogBox-Background",
-        edgeFile = "Interface/DialogFrame/UI-DialogBox-Border",
-        tile     = true, tileSize = 32, edgeSize = 32,
-        insets   = { left = 11, right = 12, top = 12, bottom = 11 },
+    optionsFrame = skin:CreateWindow({
+        name = "RCLOptionsFrame", title = "ReadyCheck Loadouts", addon = addonName,
+        width = 760, height = 560, minWidth = 640, minHeight = 420,
+        hint = "Changes save as you go. /rcl opens this window.",
+        buttons = { {
+            text = "Test window",
+            onClick = function()
+                optionsFrame:Hide()
+                ShowLoadoutWindow()
+            end,
+        } },
+        pages = {
+            { title = "Ready check",   build = BuildReadyCheckPage },
+            { title = "Announcements", build = BuildAnnouncementsPage },
+            { title = "Auto-switch",   build = BuildAutoSwitchPage },
+            { title = "Appearance",    build = BuildAppearancePage },
+        },
     })
-
-    local optBG = optionsFrame:CreateTexture(nil, "BORDER")
-    optBG:SetPoint("TOPLEFT", optionsFrame, "TOPLEFT", 12, -12)
-    optBG:SetPoint("BOTTOMRIGHT", optionsFrame, "BOTTOMRIGHT", -12, 12)
-    optBG:SetColorTexture(0.05, 0.05, 0.06, 0.95)
-
-    local optionsCloseBtn = CreateFrame("Button", nil, optionsFrame, "UIPanelCloseButton")
-    optionsCloseBtn:SetPoint("TOPRIGHT", optionsFrame, "TOPRIGHT", -4, -4)
-    optionsCloseBtn:SetScript("OnClick", function() optionsFrame:Hide() end)
-
-    local function CreateCheck(labelText, relativeFrame, offset)
-        local cb = CreateFrame("CheckButton", nil, optionsFrame, "UICheckButtonTemplate")
-        cb:SetPoint("TOPLEFT", relativeFrame, "BOTTOMLEFT", 0, offset)
-        local fs = optionsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-        fs:SetPoint("LEFT", cb, "RIGHT", 8, 0)
-        fs:SetText(labelText)
-        return cb
-    end
-
-    local function CreateSectionHeader(text, relativeFrame, offset)
-        local h = optionsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-        h:SetPoint("TOPLEFT", relativeFrame, "BOTTOMLEFT", -4, offset)
-        h:SetText(text)
-        h:SetTextColor(1, 0.82, 0)
-        return h
-    end
-
-    -- Suffix every slider name so we can grab Low/High/Text via _G
-    local sliderCounter = 0
-    local function CreateSlider(parent, anchorFrame, offsetX, offsetY, label, minVal, maxVal, step, currentVal, formatFn, onChange)
-        sliderCounter = sliderCounter + 1
-        local name = "RCLSlider" .. sliderCounter
-        local s = CreateFrame("Slider", name, parent, "OptionsSliderTemplate")
-        s:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", offsetX, offsetY)
-        s:SetWidth(170)
-        s:SetMinMaxValues(minVal, maxVal)
-        s:SetValueStep(step)
-        s:SetObeyStepOnDrag(true)
-        s:SetValue(currentVal)
-        _G[name .. "Low"]:SetText(tostring(minVal))
-        _G[name .. "High"]:SetText(tostring(maxVal))
-        local textRegion = _G[name .. "Text"]
-        textRegion:SetText(label .. ": " .. formatFn(currentVal))
-        s:SetScript("OnValueChanged", function(self, value)
-            textRegion:SetText(label .. ": " .. formatFn(value))
-            onChange(value)
-        end)
-        return s
-    end
-
-    local optTitle = optionsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
-    optTitle:SetPoint("TOP", optionsFrame, "TOP", 0, -18)
-    optTitle:SetText("ReadyCheck Loadouts Options")
-
-    -- Two-column layout. Each column's chain of items anchors off the previous item in that
-    -- column as before; the FIRST section header in each column anchors to its column's root
-    -- (an invisible 1x1 frame) so the two columns are independent.
-    local col1Anchor = CreateFrame("Frame", nil, optionsFrame)
-    col1Anchor:SetSize(1, 1)
-    col1Anchor:SetPoint("TOPLEFT", optionsFrame, "TOPLEFT", 24, -50)
-
-    local col2Anchor = CreateFrame("Frame", nil, optionsFrame)
-    col2Anchor:SetSize(1, 1)
-    col2Anchor:SetPoint("TOPLEFT", optionsFrame, "TOPLEFT", 304, -50)
-
-    -- === Column 1: Display ===
-    local displayHeader = CreateSectionHeader("Display", col1Anchor, -6)
-
-    raidCheckbox = CreateCheck("Show window during Raid", displayHeader, -6)
-    raidCheckbox:SetScript("OnClick", function(self) settings.showInRaid = self:GetChecked() end)
-    AddSimpleTooltip(raidCheckbox, "Raid Ready Check", "Displays the loadout window when a ready check fires inside a raid instance.")
-
-    dungeonCheckbox = CreateCheck("Show window during Dungeon", raidCheckbox, -10)
-    dungeonCheckbox:SetScript("OnClick", function(self) settings.showInDungeon = self:GetChecked() end)
-    AddSimpleTooltip(dungeonCheckbox, "Dungeon Ready Check", "Displays the loadout window when a ready check fires inside a dungeon instance.")
-
-    lootSpecCheckbox = CreateCheck("Show Loot Specialization", dungeonCheckbox, -10)
-    lootSpecCheckbox:SetScript("OnClick", function(self) settings.showLootSpec = self:GetChecked() end)
-    AddSimpleTooltip(lootSpecCheckbox, "Loot Specialization", "Displays your active loot specialization on the ready check window. Shows 'Active Spec' if you haven't set a separate loot spec.")
-
-    durabilityCheckbox = CreateCheck("Show Gear Durability", lootSpecCheckbox, -10)
-    durabilityCheckbox:SetScript("OnClick", function(self) settings.showDurability = self:GetChecked() end)
-    AddSimpleTooltip(durabilityCheckbox, "Gear Durability", "Displays your average gear durability percentage (and the lowest single item) on the ready check window. Color-coded green/yellow/red.")
-
-    poisonCheckbox = CreateCheck("Warn on missing Poisons (Rogue Only)", durabilityCheckbox, -10)
-    poisonCheckbox:SetScript("OnClick", function(self) settings.showPoisons = self:GetChecked() end)
-    AddSimpleTooltip(poisonCheckbox, "Weapon Poisons", "Shows your active lethal and non-lethal weapon poisons on the ready check window, with a red warning when one is missing. Rogues only; other classes never see the line.")
-
-    -- === Column 1: Announcements ===
-    local sayHeader = CreateSectionHeader("Announcements", poisonCheckbox, -16)
-
-    sayCheckbox = CreateCheck("Output loadout in chat", sayHeader, -6)
-    sayCheckbox:SetScript("OnClick", function(self) settings.sayLoadout = self:GetChecked() end)
-    AddSimpleTooltip(sayCheckbox, "Announce Loadout", "Announces your active talent loadout name so your group can see it.")
-
-    sayRunesCheckbox = CreateCheck("Output Runes in chat (DK Only)", sayCheckbox, -10)
-    sayRunesCheckbox:SetScript("OnClick", function(self) settings.sayRunes = self:GetChecked() end)
-    AddSimpleTooltip(sayRunesCheckbox, "Announce Runes", "Announces your active Runeforge enchants when a ready check fires.")
-
-    sayDurabilityCheckbox = CreateCheck("Output Gear Durability in chat", sayRunesCheckbox, -10)
-    sayDurabilityCheckbox:SetScript("OnClick", function(self) settings.sayDurability = self:GetChecked() end)
-    AddSimpleTooltip(sayDurabilityCheckbox, "Announce Durability", "Announces your average gear durability percentage when a ready check fires.")
-
-    -- Channel dropdown (label fits beside the dropdown in this column width)
-    local channelLabel = optionsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    channelLabel:SetPoint("TOPLEFT", sayDurabilityCheckbox, "BOTTOMLEFT", 4, -14)
-    channelLabel:SetText("Chat channel:")
-
-    channelDropdown = CreateFrame("DropdownButton", "RCLChannelDropdown", optionsFrame, "WowStyle1DropdownTemplate")
-    channelDropdown:SetPoint("LEFT", channelLabel, "RIGHT", 10, 0)
-    channelDropdown:SetWidth(160)
-    channelDropdown:SetText(GetChannelLabel(settings.outputChannel))
-    channelDropdown:SetupMenu(function(dropdown, rootDescription)
-        for _, ch in ipairs(CHANNEL_OPTIONS) do
-            rootDescription:CreateRadio(ch.label,
-                function() return settings.outputChannel == ch.value end,
-                function()
-                    settings.outputChannel = ch.value
-                    UpdateChannelDropdownText()
-                end)
-        end
-    end)
-    AddSimpleTooltip(channelDropdown, "Output Channel", "Which chat channel announcements are sent to. 'Smart (auto)' picks /instance, /raid, or /party based on your current group, falling back to /say when solo.")
-
-    -- === Column 2: Auto-Switch ===
-    local autoHeader = CreateSectionHeader("Auto-Switch", col2Anchor, -6)
-
-    autoCheckbox = CreateCheck("Auto-switch to preset in M+", autoHeader, -6)
-    autoCheckbox:SetScript("OnClick", function(self) settings.autoSwitch = self:GetChecked() end)
-    AddSimpleTooltip(autoCheckbox, "Auto-Switch Talents", "Automatically changes your talents to the assigned preset for the current Mythic/Mythic+ dungeon when a ready check fires.")
-
-    -- Dungeon presets: label on its own line, dropdown stacked below (label too long to sit
-    -- beside a 160-wide dropdown within this column).
-    local dropdownLabel = optionsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    dropdownLabel:SetPoint("TOPLEFT", autoCheckbox, "BOTTOMLEFT", 4, -14)
-    dropdownLabel:SetText("Assign Dungeon Presets:")
-
-    local dungeonDropdown = CreateFrame("DropdownButton", "RCLDungeonDropdown", optionsFrame, "WowStyle1DropdownTemplate")
-    dungeonDropdown:SetPoint("TOPLEFT", dropdownLabel, "BOTTOMLEFT", -4, -4)
-    dungeonDropdown:SetWidth(180)
-    dungeonDropdown:SetText("Configure Presets...")
-    dungeonDropdown.UpdateText = function(self) end -- lock text
-
-    dungeonDropdown:SetupMenu(function(dropdown, rootDescription)
-        local specIndex = C_SpecializationInfo.GetSpecialization()
-        if not specIndex then
-            rootDescription:CreateTitle("No specialization active")
-            return
-        end
-        local specID = C_SpecializationInfo.GetSpecializationInfo(specIndex)
-        local configs = C_ClassTalents.GetConfigIDsBySpecID(specID)
-
-        local dungeons = GetSeasonalDungeons()
-        RetireStalePresets(dungeons)
-        if #dungeons == 0 then
-            rootDescription:CreateTitle("Dungeon list unavailable")
-            return
-        end
-
-        for _, dungeon in ipairs(dungeons) do
-            local dungeonMenu = rootDescription:CreateButton(dungeon.name)
-            if not configs or #configs == 0 then
-                dungeonMenu:CreateTitle("No saved loadouts")
-            else
-                for _, cID in ipairs(configs) do
-                    local cInfo = C_Traits.GetConfigInfo(cID)
-                    local talentName = cInfo and cInfo.name or "Unnamed"
-                    dungeonMenu:CreateRadio(talentName,
-                        function() return settings.dungeonPresets[dungeon.id] == cID end,
-                        function() settings.dungeonPresets[dungeon.id] = cID end)
-                end
-            end
-        end
-    end)
-
-    dungeonDropdown:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Current Dungeon Presets", 1, 0.82, 0)
-        local hasPresets = false
-        for _, dungeon in ipairs(GetSeasonalDungeons()) do
-            local configID = settings.dungeonPresets[dungeon.id]
-            if configID then
-                local cInfo = C_Traits.GetConfigInfo(configID)
-                local talentName = cInfo and cInfo.name or "Unknown"
-                GameTooltip:AddDoubleLine(dungeon.name, talentName, 1, 1, 1, 0, 1, 0)
-                hasPresets = true
-            end
-        end
-        if not hasPresets then
-            GameTooltip:AddLine("No presets assigned.", 0.5, 0.5, 0.5, true)
-        end
-        GameTooltip:Show()
-    end)
-    dungeonDropdown:SetScript("OnLeave", function() GameTooltip:Hide() end)
-
-    -- === Column 2: Frame Appearance ===
-    local frameHeader = CreateSectionHeader("Frame Appearance", dungeonDropdown, -16)
-
-    scaleSlider = CreateSlider(
-        optionsFrame, frameHeader, 18, -22,
-        "Scale", 0.5, 2.0, 0.05, settings.frameScale or 1.0,
-        function(v) return string.format("%.2f", v) end,
-        function(v)
-            settings.frameScale = v
-            frame:SetScale(v)
-        end
-    )
-    AddSimpleTooltip(scaleSlider, "Frame Scale", "Scales the ready check window. 1.00 is default.")
-
-    opacitySlider = CreateSlider(
-        optionsFrame, scaleSlider, 0, -28,
-        "Opacity", 0.1, 1.0, 0.05, settings.frameOpacity or 1.0,
-        function(v) return string.format("%d%%", math.floor(v * 100 + 0.5)) end,
-        function(v)
-            settings.frameOpacity = v
-            frame:SetAlpha(v)
-        end
-    )
-    AddSimpleTooltip(opacitySlider, "Frame Opacity", "Sets the transparency of the ready check window. 100% is fully opaque.")
-
-    lockFrameCheckbox = CreateCheck("Lock frame position", opacitySlider, -16)
-    lockFrameCheckbox:SetScript("OnClick", function(self) settings.lockFrame = self:GetChecked() end)
-    AddSimpleTooltip(lockFrameCheckbox, "Lock Frame", "Prevents the ready check window from being dragged.")
-
-    -- === Column 2: Consumables ===
-    local consHeader = CreateSectionHeader("Consumables", lockFrameCheckbox, -16)
-
-    consumablesCheckbox = CreateCheck("Show Tracked Consumables", consHeader, -8)
-    consumablesCheckbox:SetScript("OnClick", function(self) settings.showConsumables = self:GetChecked() end)
-    AddSimpleTooltip(consumablesCheckbox, "Tracked Consumables", "Shows your tracked consumables and their counts on the ready check window, color-coded green/yellow/red.")
-
-    consumablesLowCheckbox = CreateCheck("Only show low/missing", consumablesCheckbox, -10)
-    consumablesLowCheckbox:SetScript("OnClick", function(self) settings.consumablesLowOnly = self:GetChecked() end)
-    AddSimpleTooltip(consumablesLowCheckbox, "Low/Missing Only", "When checked, the ready check window only lists consumables below their threshold, hiding the ones you have enough of.")
-
-    -- === Bottom buttons ===
-    local testBtn = CreateFrame("Button", nil, optionsFrame, "GameMenuButtonTemplate")
-    testBtn:SetSize(115, 24)
-    testBtn:SetPoint("BOTTOMLEFT", optionsFrame, "BOTTOMLEFT", 20, 20)
-    testBtn:SetText("Test Window")
-    testBtn:SetScript("OnClick", function()
-        optionsFrame:Hide()
-        ShowLoadoutWindow()
-    end)
-    AddSimpleTooltip(testBtn, "Test Window", "Simulates a ready check to let you preview how your loadout window looks.")
-
-    local resetBtn = CreateFrame("Button", nil, optionsFrame, "UIPanelButtonTemplate")
-    resetBtn:SetSize(120, 24)
-    resetBtn:SetPoint("BOTTOM", optionsFrame, "BOTTOM", 0, 20)
-    resetBtn:SetText("Reset Position")
-    resetBtn:SetScript("OnClick", function()
-        ResetFramePosition()
-        print("|cff00ccff[RCL]|r Frame position reset to center.")
-    end)
-    AddSimpleTooltip(resetBtn, "Reset Position", "Moves the ready check window back to the center of the screen.")
-
-    local clearBtn = CreateFrame("Button", nil, optionsFrame, "UIPanelButtonTemplate")
-    clearBtn:SetSize(120, 24)
-    clearBtn:SetPoint("BOTTOMRIGHT", optionsFrame, "BOTTOMRIGHT", -20, 20)
-    clearBtn:SetText("Clear All Presets")
-    clearBtn:SetScript("OnClick", function()
-        wipe(settings.dungeonPresets)
-        if settings.retiredDungeonPresets then wipe(settings.retiredDungeonPresets) end
-        print("|cff00ccff[RCL]|r All dungeon presets cleared.")
-    end)
-    AddSimpleTooltip(clearBtn, "Clear All Presets", "Removes all assigned dungeon talent presets from your database.")
-
-    -- Opens the dedicated Tracked Consumables manager. Sits in column 2 directly under the
-    -- Consumables checkboxes, where Frame Appearance leaves empty space below it.
-    local consumablesBtn = CreateFrame("Button", nil, optionsFrame, "UIPanelButtonTemplate")
-    consumablesBtn:SetSize(160, 24)
-    consumablesBtn:SetPoint("TOPLEFT", consumablesLowCheckbox, "BOTTOMLEFT", 0, -12)
-    consumablesBtn:SetText("Manage Consumables...")
-    consumablesBtn:SetScript("OnClick", function()
-        EnsureConsumablesFrame()
-        UpdateConsumablesDisplay()
-        RCLConsumablesFrame:Show()
-    end)
-    AddSimpleTooltip(consumablesBtn, "Manage Consumables", "Opens the tracked-consumables manager, where you can adjust low-supply thresholds and stop tracking items.")
-
-    -- Hide it initially so the first /rcl toggle works correctly
-    optionsFrame:Hide()
-end
-
-local function UpdateOptionsDisplay()
-    if not optionsFrame then return end
-    raidCheckbox:SetChecked(settings.showInRaid)
-    dungeonCheckbox:SetChecked(settings.showInDungeon)
-    sayCheckbox:SetChecked(settings.sayLoadout)
-    sayRunesCheckbox:SetChecked(settings.sayRunes)
-    lootSpecCheckbox:SetChecked(settings.showLootSpec)
-    durabilityCheckbox:SetChecked(settings.showDurability)
-    poisonCheckbox:SetChecked(settings.showPoisons)
-    consumablesCheckbox:SetChecked(settings.showConsumables)
-    consumablesLowCheckbox:SetChecked(settings.consumablesLowOnly)
-    sayDurabilityCheckbox:SetChecked(settings.sayDurability)
-    autoCheckbox:SetChecked(settings.autoSwitch)
-    lockFrameCheckbox:SetChecked(settings.lockFrame)
-    scaleSlider:SetValue(settings.frameScale or 1.0)
-    opacitySlider:SetValue(settings.frameOpacity or 1.0)
-    UpdateChannelDropdownText()
 end
 
 -- ============================================================
@@ -913,6 +807,7 @@ eFrame:RegisterEvent("PLAYER_LOGIN")
 eFrame:SetScript("OnEvent", function(self, event, arg1)
     if event == "ADDON_LOADED" and arg1 == addonName then
         LoadSettings()
+        skin:Apply()
         ApplyFrameAppearance()
 
     elseif event == "PLAYER_LOGIN" then
@@ -926,10 +821,8 @@ eFrame:SetScript("OnEvent", function(self, event, arg1)
         -- UPDATE_INVENTORY_DURABILITY has no slot arg and always indicates a relevant change.
         if event == "PLAYER_EQUIPMENT_CHANGED" and not DURABILITY_SLOTS[arg1] then return end
         if frame:IsShown() and settings.showDurability then
-            local text = BuildDurabilityText()
-            if text then
-                durabilityLabel:SetText(text)
-            end
+            UpdateDurabilityRow()
+            LayoutLoadoutWindow()
         end
 
     elseif event == "READY_CHECK" then
@@ -937,7 +830,7 @@ eFrame:SetScript("OnEvent", function(self, event, arg1)
         local _, _, diffID, _, _, _, _, instID = GetInstanceInfo()
         local isMythic = IsMythicDifficulty(diffID)
 
-        local autoSwitchedText = ""
+        local switched
         if isMythic and settings.autoSwitch and not InCombatLockdown() then
             local presetID = settings.dungeonPresets[instID]
             local specIndex = C_SpecializationInfo.GetSpecialization()
@@ -949,9 +842,9 @@ eFrame:SetScript("OnEvent", function(self, event, arg1)
                     local pInfo = C_Traits.GetConfigInfo(presetID)
                     local pName = pInfo and pInfo.name or "Preset"
                     if ok then
-                        autoSwitchedText = "\n|cff00ff00[Auto-Switched to: " .. pName .. "]|r"
+                        switched = { ok = true, name = pName, text = "Auto-switched to " .. pName }
                     else
-                        autoSwitchedText = "\n|cffff0000[Auto-Switch failed — load " .. pName .. " manually]|r"
+                        switched = { ok = false, text = "Auto-switch failed. Load " .. pName .. " yourself." }
                         print("|cff00ccff[RCL]|r LoadConfig returned false for preset:", pName)
                     end
                 end
@@ -964,7 +857,7 @@ eFrame:SetScript("OnEvent", function(self, event, arg1)
         if not inInst then shouldShow = true end
 
         if shouldShow then
-            ShowLoadoutWindow(autoSwitchedText, diffID, instID)
+            ShowLoadoutWindow(switched, diffID, instID)
         end
 
     elseif event == "PLAYER_REGEN_DISABLED" then
@@ -1041,7 +934,7 @@ local function ConsumableCount(id)
     return C_Item.GetItemCount(id, false, false, false)
 end
 
--- Parallels DurabilityColor but keyed on count vs threshold. Returns (colorEscape, statusWord).
+-- Colors for the game's own chat window. Returns (colorEscape, statusWord).
 local function ConsumableColor(count, threshold)
     if count == 0 then
         return "|cffff0000", "out"
@@ -1050,6 +943,13 @@ local function ConsumableColor(count, threshold)
     else
         return "|cff00ff00", "ok"
     end
+end
+
+-- The same rule for the themed windows. Returns a badge status and the word next to it.
+local STATUS_OF = { out = { "bad", "Out" }, low = { "warn", "Low" }, ok = { "good", "OK" } }
+local function ConsumableStatus(count, threshold)
+    local _, word = ConsumableColor(count, threshold)
+    return STATUS_OF[word][1], STATUS_OF[word][2]
 end
 
 -- Index in settings.trackedConsumables that represents the same item as `id`, or nil. Matching is
@@ -1141,222 +1041,136 @@ local function ScanBags(includeOther)
     return found
 end
 
--- Returns the formatted consumables block for the ready check window, or nil when there is nothing
--- to show. Mirrors BuildDurabilityText so ShowLoadoutWindow can treat it the same way. Assigned to
--- the local forward-declared above ShowLoadoutWindow (depends on ConsumableCount/ConsumableColor/
--- ConsumableName/DEFAULT_CONSUMABLE_THRESHOLD, which aren't in scope until here).
-function BuildConsumablesText()
-    local tracked = settings.trackedConsumables
-    if not tracked or #tracked == 0 then return nil end
-    local lines = {}
-    for _, entry in ipairs(tracked) do
-        local threshold = entry.threshold or DEFAULT_CONSUMABLE_THRESHOLD
+-- Fills the consumables block of the ready check window. Assigned to the local forward-declared
+-- above ShowLoadoutWindow (depends on ConsumableCount/ConsumableStatus/ConsumableName/
+-- DEFAULT_CONSUMABLE_THRESHOLD, which aren't in scope until here).
+function UpdateConsumableRows()
+    consumablesShown = 0
+    if not settings.showConsumables then return end
+    for _, entry in ipairs(settings.trackedConsumables or {}) do
         local count = ConsumableCount(entry.id)
-        local color, status = ConsumableColor(count, threshold)
-        if (not settings.consumablesLowOnly) or status ~= "ok" then
-            lines[#lines + 1] = ConsumableName(entry.id) .. ": " .. color .. count .. "|r"
+        local status, word = ConsumableStatus(count, entry.threshold or DEFAULT_CONSUMABLE_THRESHOLD)
+        if (not settings.consumablesLowOnly) or status ~= "good" then
+            consumablesShown = consumablesShown + 1
+            local row = AcquireConsumableRow(consumablesShown)
+            row.badge:SetStatus(status)
+            row.name:SetText(ConsumableName(entry.id))
+            row.count:SetText(status == "good" and tostring(count) or (count .. "  " .. skin:Wrap(status, word)))
         end
     end
-    if #lines == 0 then return nil end
-    return "Consumables:\n" .. table.concat(lines, "\n")
 end
 
 -- ============================================================
 -- Consumable Tracking (Phase 2: tracked-consumables manager UI)
 -- ============================================================
--- These assign the locals forward-declared above EnsureOptionsFrame. They sit HERE, after the
--- consumable engine, because their bodies call ConsumableName/ConsumableCount/ConsumableColor/
+-- These assign the locals forward-declared above BuildReadyCheckPage. They sit HERE, after the
+-- consumable engine, because their bodies call ConsumableName/ConsumableCount/ConsumableStatus/
 -- UntrackConsumable -- locals not in lexical scope until this point. (Plain `function Name` rather
 -- than `local function Name`, so we populate the existing upvalues instead of shadowing them.)
 
--- Build the manager frame once; no-op on subsequent calls. Styled to match RCLOptionsFrame.
+local MANAGER_PAD = 20
+
+-- Build the manager frame once; no-op on subsequent calls.
 function EnsureConsumablesFrame()
     if RCLConsumablesFrame then return end
 
-    local f = CreateFrame("Frame", "RCLConsumablesFrame", UIParent, "BackdropTemplate")
-    f:SetFrameStrata("DIALOG")
-    f:SetSize(400, 460)
-    f:SetPoint("CENTER")
-    f:SetMovable(true)
-    f:EnableMouse(true)
-    f:RegisterForDrag("LeftButton")
-    f:SetScript("OnDragStart", f.StartMoving)
-    f:SetScript("OnDragStop", f.StopMovingOrSizing)
-    f:SetClampedToScreen(true)
-    f:SetResizable(true)
-    f:SetResizeBounds(400, 200)
-    f:SetBackdrop({
-        bgFile   = "Interface/DialogFrame/UI-DialogBox-Background",
-        edgeFile = "Interface/DialogFrame/UI-DialogBox-Border",
-        tile     = true, tileSize = 32, edgeSize = 32,
-        insets   = { left = 11, right = 12, top = 12, bottom = 11 },
+    local f = skin:CreatePanel({
+        name = "RCLConsumablesFrame", eyebrow = "ReadyCheck Loadouts", title = "Tracked consumables",
+        width = 480, height = 500, minWidth = 440, minHeight = 320, strata = "DIALOG", escape = true,
     })
 
-    local consBG = f:CreateTexture(nil, "BORDER")
-    consBG:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -12)
-    consBG:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 12)
-    consBG:SetColorTexture(0.05, 0.05, 0.06, 0.95)
-
-    -- Resize grip in the bottom-right corner; dragging it resizes the frame and reflows the rows.
-    local resizeGrip = CreateFrame("Button", nil, f)
-    resizeGrip:SetSize(16, 16)
-    resizeGrip:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -8, 8)
-    resizeGrip:SetNormalTexture("Interface/ChatFrame/UI-ChatIM-SizeGrabber-Up")
-    resizeGrip:SetPushedTexture("Interface/ChatFrame/UI-ChatIM-SizeGrabber-Down")
-    resizeGrip:SetHighlightTexture("Interface/ChatFrame/UI-ChatIM-SizeGrabber-Highlight")
-    resizeGrip:SetScript("OnMouseDown", function() f:StartSizing("BOTTOMRIGHT") end)
-    resizeGrip:SetScript("OnMouseUp", function()
-        f:StopMovingOrSizing()
-        UpdateConsumablesDisplay()
-    end)
-
-    -- Reflow rows live while dragging so the name column keeps filling the new width.
-    f:SetScript("OnSizeChanged", function()
-        if UpdateConsumablesDisplay then UpdateConsumablesDisplay() end
-    end)
-
-    local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
-    closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, -4)
-    closeBtn:SetScript("OnClick", function() f:Hide() end)
-
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
-    title:SetPoint("TOP", f, "TOP", 0, -18)
-    title:SetText("Tracked Consumables")
-
     -- "Add from Bags" dropdown: lists carried consumables that aren't tracked yet; picking one
-    -- tracks it. Mirrors the options-frame dropdowns (same template + SetupMenu pattern); UpdateText
-    -- is locked so the summary label stays "Add from Bags" like the dungeon-preset dropdown.
-    local addBagsDropdown = CreateFrame("DropdownButton", "RCLAddBagsDropdown", f, "WowStyle1DropdownTemplate")
-    addBagsDropdown:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -44)
-    addBagsDropdown:SetWidth(180)
-    addBagsDropdown:SetText("Add from Bags")
-    addBagsDropdown.UpdateText = function(self) end -- lock text
-    addBagsDropdown:SetupMenu(function(dropdown, rootDescription)
-        local found = ScanBags(false)
-        local addedAny = false
-        for _, entry in ipairs(found) do
-            if FindTrackedIndex(entry.id) == nil then
-                rootDescription:CreateButton(ConsumableName(entry.id) .. "  x" .. entry.count, function()
-                    TrackConsumable(entry.id)
-                    UpdateConsumablesDisplay()
-                end)
-                addedAny = true
+    -- tracks it.
+    f.addBags = skin:CreateDropdown(f, {
+        name = "RCLAddBagsDropdown", text = "Add from bags",
+        menu = function(menu)
+            local addedAny = false
+            for _, entry in ipairs(ScanBags(false)) do
+                if FindTrackedIndex(entry.id) == nil then
+                    menu:Button(ConsumableName(entry.id) .. "  x" .. entry.count, function()
+                        TrackConsumable(entry.id)
+                        UpdateConsumablesDisplay()
+                    end)
+                    addedAny = true
+                end
             end
-        end
-        if not addedAny then
-            rootDescription:CreateTitle("Nothing new to add")
-        end
-    end)
+            if not addedAny then menu:Title("Nothing new to add") end
+        end,
+    })
 
-    -- "Add from Catalog" dropdown: the curated quick-add source, sitting beside "Add from Bags".
-    -- Each catalog category becomes a submenu, each item a leaf that tracks its canonical id. Same
-    -- template + SetupMenu pattern and the same locked UpdateText so the summary stays "Add from Catalog".
-    local addCatalogDropdown = CreateFrame("DropdownButton", "RCLAddCatalogDropdown", f, "WowStyle1DropdownTemplate")
-    addCatalogDropdown:SetPoint("LEFT", addBagsDropdown, "RIGHT", 8, 0)
-    addCatalogDropdown:SetWidth(180)
-    addCatalogDropdown:SetText("Add from Catalog")
-    addCatalogDropdown.UpdateText = function(self) end -- lock text
-    addCatalogDropdown:SetupMenu(function(dropdown, rootDescription)
-        for _, category in ipairs(RCL.CONSUMABLE_CATALOG or {}) do
-            local submenu = rootDescription:CreateButton(category.label)
-            for _, item in ipairs(category.items) do
-                submenu:CreateButton(item.name, function()
-                    TrackConsumable(item.ids[1])
-                    UpdateConsumablesDisplay()
-                end)
+    -- "Add from Catalog" dropdown: the curated quick-add source. Each catalog category becomes a
+    -- submenu, each item a leaf that tracks its canonical id.
+    f.addCatalog = skin:CreateDropdown(f, {
+        name = "RCLAddCatalogDropdown", text = "Add from catalog",
+        menu = function(menu)
+            for _, category in ipairs(RCL.CONSUMABLE_CATALOG or {}) do
+                local submenu = menu:Button(category.label)
+                for _, item in ipairs(category.items) do
+                    submenu:Button(item.name, function()
+                        TrackConsumable(item.ids[1])
+                        UpdateConsumablesDisplay()
+                    end)
+                end
             end
-        end
-    end)
+        end,
+    })
 
-    -- "Copy from..." dropdown: a new row below the two Add dropdowns. Lists every other character
-    -- with a non-empty saved list; picking one opens a confirm popup that replaces this character's
-    -- tracked list with a copy of theirs. Same template + locked-UpdateText pattern as above.
-    local copyFromDropdown = CreateFrame("DropdownButton", "RCLCopyFromDropdown", f, "WowStyle1DropdownTemplate")
-    copyFromDropdown:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -74)
-    copyFromDropdown:SetWidth(180)
-    copyFromDropdown:SetText("Copy from...")
-    copyFromDropdown.UpdateText = function(self) end -- lock text
-    copyFromDropdown:SetupMenu(function(dropdown, rootDescription)
-        local store = ReadyCheckLoadoutsAccountDB and ReadyCheckLoadoutsAccountDB.consumablesByCharacter
-        local addedAny = false
-        for key, value in pairs(store or {}) do
-            if key ~= myCharKey and type(value) == "table" and #value > 0 then
-                rootDescription:CreateButton(key, function()
-                    StaticPopup_Show("RCL_COPY_CONSUMABLES", key, nil, { sourceKey = key })
-                end)
-                addedAny = true
+    -- "Copy from..." dropdown: lists every other character with a non-empty saved list; picking one
+    -- opens a confirm popup that replaces this character's tracked list with a copy of theirs.
+    f.copyFrom = skin:CreateDropdown(f, {
+        name = "RCLCopyFromDropdown", text = "Copy from...",
+        menu = function(menu)
+            local store = ReadyCheckLoadoutsAccountDB and ReadyCheckLoadoutsAccountDB.consumablesByCharacter
+            local addedAny = false
+            for key, value in pairs(store or {}) do
+                if key ~= myCharKey and type(value) == "table" and #value > 0 then
+                    menu:Button(key, function()
+                        StaticPopup_Show("RCL_COPY_CONSUMABLES", key, nil, { sourceKey = key })
+                    end)
+                    addedAny = true
+                end
             end
-        end
-        if not addedAny then
-            rootDescription:CreateTitle("No other characters with a saved list")
-        end
-    end)
+            if not addedAny then menu:Title("No other characters with a saved list") end
+        end,
+    })
 
     -- Quick-add search: an as-you-type box that lists untracked matches from BOTH the bags scan and
     -- the catalog (the exact two sources the Add dropdowns use), so an item can be added without
-    -- opening the long dropdowns. Forward-declared so the result buttons' OnClick closures (built
-    -- below) capture this local as an upvalue rather than a nil global -- same pattern as the file's
-    -- other forward-declared manager functions.
+    -- opening the long dropdowns.
     local UpdateSearchResults
+    f.search = skin:CreateInput(f, {
+        name = "RCLAddSearchBox", placeholder = "Search bags and catalog", icon = "search",
+        onChange = function() if UpdateSearchResults then UpdateSearchResults() end end,
+    })
+    -- Enter in this box shouldn't clear the results, so it only drops the cursor.
+    f.search:SetScript("OnEnterPressed", f.search.ClearFocus)
 
-    -- Search box on the Copy-from row, filling the space to its right. SearchBoxTemplate brings its
-    -- own magnifier and clear button; the clear button empties the text and fires OnTextChanged.
-    local searchBox = CreateFrame("EditBox", "RCLAddSearchBox", f, "SearchBoxTemplate")
-    searchBox:SetHeight(20)
-    searchBox:SetPoint("LEFT", copyFromDropdown, "RIGHT", 10, 0)
-    searchBox:SetPoint("RIGHT", f, "RIGHT", -16, 0)
-    if searchBox.Instructions then
-        searchBox.Instructions:SetText("Search bags & catalog")
-    end
-
-    -- Results overlay. Top corners pinned (TOPLEFT 16,-100; right edge at -16) so it fills the width
-    -- and grows DOWNWARD as its height is set per-update; a literal mid-RIGHT anchor would fight the
-    -- TOPLEFT for vertical position, so the top-right corner is pinned instead. Frame level is raised
-    -- above the tracked rows and an opaque BORDER texture (inset 2px) blocks rows bleeding through.
+    -- Results sit over the list, opaque, and grow downward with the number of matches.
     local results = CreateFrame("Frame", "RCLSearchResults", f)
-    results:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -100)
-    results:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -100)
-    results:SetFrameLevel(f:GetFrameLevel() + 10)
-    local resultsBG = results:CreateTexture(nil, "BORDER")
-    resultsBG:SetPoint("TOPLEFT", results, "TOPLEFT", 2, -2)
-    resultsBG:SetPoint("BOTTOMRIGHT", results, "BOTTOMRIGHT", -2, 2)
-    resultsBG:SetColorTexture(0.05, 0.05, 0.06, 0.95)
+    results:SetFrameLevel(f:GetFrameLevel() + 30)
+    results:EnableMouse(true)
+    skin:Box(results, 8, { fill = "surface", border = "control" })
     results:Hide()
+    f.results = results
 
-    -- Pool of up to 8 result buttons, stacked from the panel top. Each shows an item icon, a
-    -- left-justified name, and a right-justified quantity (bag count) or blank. OnClick tracks the
-    -- item via the same TrackConsumable + UpdateConsumablesDisplay path the Add dropdowns use, then
-    -- re-runs the search so the just-added item drops out of the list.
+    -- Pool of up to 8 result buttons. Each shows an item icon, a name and a quantity (bag count) or
+    -- blank. OnClick tracks the item via the same TrackConsumable + UpdateConsumablesDisplay path the
+    -- Add dropdowns use, then re-runs the search so the just-added item drops out of the list.
     results.buttons = {}
     for i = 1, 8 do
         local btn = CreateFrame("Button", nil, results)
-        btn:SetHeight(22)
-        if i == 1 then
-            btn:SetPoint("TOPLEFT", results, "TOPLEFT", 4, -4)
-            btn:SetPoint("TOPRIGHT", results, "TOPRIGHT", -4, -4)
-        else
-            btn:SetPoint("TOPLEFT", results.buttons[i - 1], "BOTTOMLEFT", 0, 0)
-            btn:SetPoint("TOPRIGHT", results.buttons[i - 1], "BOTTOMRIGHT", 0, 0)
-        end
-
-        local hl = btn:CreateTexture(nil, "HIGHLIGHT")
-        hl:SetAllPoints(btn)
-        hl:SetColorTexture(1, 1, 1, 0.15)
-
+        btn.hover = skin:Box(btn, 6, { fill = false, border = false })
         btn.icon = btn:CreateTexture(nil, "ARTWORK")
         btn.icon:SetSize(18, 18)
-        btn.icon:SetPoint("LEFT", btn, "LEFT", 2, 0)
-
-        btn.qty = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        btn.qty:SetJustifyH("RIGHT")
-        btn.qty:SetPoint("RIGHT", btn, "RIGHT", -6, 0)
-
-        btn.name = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        btn.name:SetJustifyH("LEFT")
+        btn.icon:SetPoint("LEFT", btn, "LEFT", 6, 0)
+        btn.qty = skin:Text(btn, "mono", "textMuted", "RIGHT")
+        btn.qty:SetPoint("RIGHT", btn, "RIGHT", -8, 0)
+        btn.name = skin:Text(btn, "body", "text")
         btn.name:SetWordWrap(false)
-        btn.name:SetPoint("LEFT", btn.icon, "RIGHT", 6, 0)
+        btn.name:SetPoint("LEFT", btn.icon, "RIGHT", 8, 0)
         btn.name:SetPoint("RIGHT", btn.qty, "LEFT", -6, 0)
-
+        btn:SetScript("OnEnter", function() btn.hover:Set({ fill = "surfaceHi" }) end)
+        btn:SetScript("OnLeave", function() btn.hover:Set({ fill = false }) end)
         btn:SetScript("OnClick", function(self)
             if self.matchId then
                 TrackConsumable(self.matchId)
@@ -1364,15 +1178,25 @@ function EnsureConsumablesFrame()
                 UpdateSearchResults()
             end
         end)
-
         btn:Hide()
         results.buttons[i] = btn
+    end
+
+    local function LayoutResults()
+        local height = math.max(26, Theme:FontSize("body") + 12)
+        for i, btn in ipairs(results.buttons) do
+            btn:SetHeight(height)
+            btn:ClearAllPoints()
+            btn:SetPoint("TOPLEFT", results, "TOPLEFT", 5, -(5 + (i - 1) * height))
+            btn:SetPoint("RIGHT", results, "RIGHT", -5, 0)
+        end
+        results:SetHeight((results.shown or 0) * height + 10)
     end
 
     -- Rebuild the result list from the current query. Sources and the tracked-skip check mirror the
     -- two Add dropdowns exactly; de-dupe is by CatalogKey, preferring the bag entry so its count shows.
     function UpdateSearchResults()
-        local query = strtrim(searchBox:GetText() or ""):lower()
+        local query = strtrim(f.search:GetText() or ""):lower()
         if query == "" then
             results:Hide()
             return
@@ -1419,7 +1243,7 @@ function EnsureConsumablesFrame()
         end
         table.sort(matches, function(a, b) return (a.name or "") < (b.name or "") end)
 
-        local shown = 0
+        results.shown = 0
         for i, btn in ipairs(results.buttons) do
             local cand = matches[i]
             if cand then
@@ -1429,220 +1253,208 @@ function EnsureConsumablesFrame()
                 btn.qty:SetText(cand.count and ("x" .. cand.count) or "")
                 btn.matchId = cand.id
                 btn:Show()
-                shown = i
+                results.shown = i
             else
                 btn.matchId = nil
                 btn:Hide()
             end
         end
 
-        if shown == 0 then
-            results:Hide()
-        else
-            results:SetHeight(shown * 22 + 8)
-            results:Show()
-        end
+        LayoutResults()
+        results:SetShown(results.shown > 0)
     end
 
-    -- Hook (not Set) OnTextChanged so SearchBoxTemplate keeps toggling its own clear button and
-    -- instructions; our handler just refreshes the results on every keystroke and on clear.
-    searchBox:HookScript("OnTextChanged", function() UpdateSearchResults() end)
+    -- Column headers. Quantity and threshold explain themselves on hover.
+    local function Header(text, justify, tip)
+        local h = CreateFrame("Frame", nil, f)
+        h.text = skin:Text(h, "eyebrow", "textMuted", justify)
+        h.text:SetAllPoints(h)
+        h.text:SetText(text:upper())
+        h:EnableMouse(true)
+        skin:Tooltip(h, text, tip)
+        return h
+    end
+    f.hItem = Header("Item", "LEFT", "The consumable being tracked. Hover a row's icon or name for its full in-game tooltip.")
+    f.hQty = Header("Carrying", "LEFT", "How many you carry, summed across both quality tiers. OK means at or above your threshold, Low means below it, Out means none.")
+    f.hThreshold = Header("Warn below", "CENTER", "The low-water mark. Your count reads Low below this number and Out at zero. Adjust it with the - and + buttons or type a value.")
 
-    -- Column headers (always visible). Each is a mouse-enabled Frame holding a FontString so it
-    -- can show a tooltip explaining its column. Anchored to f so they hold position as rows reflow.
-    local hItem = CreateFrame("Frame", nil, f)
-    hItem:SetSize(60, 14)
-    hItem:SetPoint("TOPLEFT", f, "TOPLEFT", 48, -104)
-    hItem:EnableMouse(true)
-    local hItemText = hItem:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    hItemText:SetAllPoints(hItem)
-    hItemText:SetJustifyH("LEFT")
-    hItemText:SetText("Item")
-    hItem:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_RIGHT"); GameTooltip:SetText("Item"); GameTooltip:AddLine("The consumable being tracked. Hover a row's icon or name for its full in-game tooltip.", 1, 1, 1, true); GameTooltip:Show() end)
-    hItem:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    f.list = skin:CreateScroll(f)
+    f.holder = CreateFrame("Frame", nil, f)
+    f.holder:SetSize(10, 10)
+    f.list.scroll:SetScrollChild(f.holder)
+    f.rows = {}
 
-    local hQty = CreateFrame("Frame", nil, f)
-    hQty:SetSize(90, 14)
-    hQty:SetPoint("TOPRIGHT", f, "TOPRIGHT", -124, -104)
-    hQty:EnableMouse(true)
-    local hQtyText = hQty:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    hQtyText:SetAllPoints(hQty)
-    hQtyText:SetJustifyH("CENTER")
-    hQtyText:SetText("Qty on hand")
-    hQty:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_RIGHT"); GameTooltip:SetText("Qty on Hand"); GameTooltip:AddLine("How many you currently carry, summed across both quality tiers. Green at or above your threshold, yellow below it, red at zero.", 1, 1, 1, true); GameTooltip:Show() end)
-    hQty:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    f.emptyText = skin:Text(f, "body", "textMuted", "CENTER")
+    f.emptyText:SetPoint("CENTER", f.list.scroll, "CENTER", 0, 0)
+    f.emptyText:SetText("No consumables tracked yet. Add some from your bags or the catalog above, or type /rcl track <itemID>.")
 
-    local hThreshold = CreateFrame("Frame", nil, f)
-    hThreshold:SetSize(72, 14)
-    hThreshold:SetPoint("TOPRIGHT", f, "TOPRIGHT", -30, -104)
-    hThreshold:EnableMouse(true)
-    local hThresholdText = hThreshold:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    hThresholdText:SetAllPoints(hThreshold)
-    hThresholdText:SetJustifyH("CENTER")
-    hThresholdText:SetText("Threshold")
-    hThreshold:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_RIGHT"); GameTooltip:SetText("Threshold"); GameTooltip:AddLine("The low-water mark. Your count turns yellow below this number and red at zero. Adjust with the - / + buttons or type a value in the box.", 1, 1, 1, true); GameTooltip:Show() end)
-    hThreshold:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    function f.Layout()
+        local width = f:GetWidth()
+        local inner = width - MANAGER_PAD * 2
+        local y = f.LayoutHead() + 14
+        local half = math.floor((inner - 8) / 2)
+        for i, control in ipairs({ f.addBags, f.addCatalog, f.copyFrom, f.search }) do
+            local column, line = (i - 1) % 2, math.floor((i - 1) / 2)
+            control:ClearAllPoints()
+            control:SetWidth(half)
+            control:SetHeight(f.addBags:GetHeight())
+            control:SetPoint("TOPLEFT", f, "TOPLEFT", MANAGER_PAD + column * (half + 8), -(y + line * (f.addBags:GetHeight() + 8)))
+        end
+        y = y + 2 * f.addBags:GetHeight() + 8
+        results:ClearAllPoints()
+        results:SetPoint("TOPLEFT", f, "TOPLEFT", MANAGER_PAD, -(y + 6))
+        results:SetWidth(inner)
+        LayoutResults()
+        y = y + 16
 
-    f:Hide()
+        -- Columns, right to left: + box - | carrying | name
+        local scale = math.max(1, (Theme:TextScale() + 1) / 2)
+        f.boxWidth = math.floor(46 * scale)
+        f.stepWidth = f.boxWidth + 2 * 26 + 12
+        f.qtyWidth = math.floor(84 * scale)
+        local headHeight = Theme:FontSize("eyebrow") + 4
+        f.hItem:ClearAllPoints()
+        f.hItem:SetPoint("TOPLEFT", f, "TOPLEFT", MANAGER_PAD + 64, -y)
+        f.hItem:SetSize(math.max(40, inner - 64 - f.stepWidth - f.qtyWidth - 24), headHeight)
+        f.hThreshold:ClearAllPoints()
+        f.hThreshold:SetPoint("TOPRIGHT", f, "TOPRIGHT", -(MANAGER_PAD + 12), -y)
+        f.hThreshold:SetSize(f.stepWidth, headHeight)
+        f.hQty:ClearAllPoints()
+        f.hQty:SetPoint("RIGHT", f.hThreshold, "LEFT", -12, 0)
+        f.hQty:SetSize(f.qtyWidth, headHeight)
+        y = y + headHeight + 8
+
+        f.list.scroll:ClearAllPoints()
+        f.list.scroll:SetPoint("TOPLEFT", f, "TOPLEFT", MANAGER_PAD, -y)
+        f.list.scroll:SetSize(inner, math.max(20, f:GetHeight() - y - 18))
+        f.list.bar:ClearAllPoints()
+        f.list.bar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -7, -y)
+        f.list.bar:SetHeight(math.max(20, f:GetHeight() - y - 30))
+        f.emptyText:SetWidth(inner - 40)
+        f.rowHeight = math.max(34, Theme:FontSize("body") + 20)
+    end
+
+    f:SetScript("OnSizeChanged", function() UpdateConsumablesDisplay() end)
+    f:SetScript("OnHide", function() f.search:SetText("") end)
+    skin:OnChange(function() if f:IsShown() then UpdateConsumablesDisplay() end end)
 end
 
--- Render settings.trackedConsumables into a reusable row pool on the frame so repeated refreshes
--- show/hide rows instead of leaking new frames. Each row: name, color-coded count, threshold
--- stepper, and a remove control. Safe to call any time the frame exists.
+-- One row of the list: remove, icon, name, how many you carry, and the warning threshold.
+local function CreateManagerRow(f)
+    local row = CreateFrame("Frame", nil, f.holder)
+    row.line = skin:Fill(row, "border", "BACKGROUND", 1)
+    row.line:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 0)
+    row.line:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", 0, 0)
+
+    -- Hovering anywhere on the row (icon, name, or count) shows the item tooltip.
+    row:EnableMouse(true)
+    row:SetScript("OnEnter", function(self)
+        if self.entry then
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetItemByID(self.entry.id)
+            GameTooltip:Show()
+        end
+    end)
+    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    -- The pooled handlers read row.entry, so they always act on whatever item this row shows now.
+    row.remove = skin:CreateButton(row, {
+        icon = "cross", height = 24, iconSize = 10, tooltip = "Stop tracking",
+        onClick = function()
+            if row.entry then
+                UntrackConsumable(row.entry.id)
+                UpdateConsumablesDisplay()
+            end
+        end,
+    })
+    row.remove:SetPoint("LEFT", row, "LEFT", 0, 0)
+
+    row.icon = row:CreateTexture(nil, "ARTWORK")
+    row.icon:SetSize(22, 22)
+    row.icon:SetPoint("LEFT", row.remove, "RIGHT", 10, 0)
+
+    row.name = skin:Text(row, "body", "text")
+    row.name:SetWordWrap(false)
+
+    local function Step(by)
+        row.thresholdBox:ClearFocus()   -- saves a half-typed number first
+        local e = row.entry
+        if e then
+            e.threshold = math.max(1, (e.threshold or DEFAULT_CONSUMABLE_THRESHOLD) + by)
+            UpdateConsumablesDisplay()
+        end
+    end
+    row.plus = skin:CreateButton(row, { icon = "plus", height = 26, iconSize = 10, onClick = function() Step(1) end })
+    row.plus:SetPoint("RIGHT", row, "RIGHT", -12, 0)
+    row.thresholdBox = skin:CreateInput(row, {
+        numeric = true, maxLetters = 5, justify = "CENTER", commitOnBlur = true,
+        get = function() return row.entry and row.entry.threshold or DEFAULT_CONSUMABLE_THRESHOLD end,
+        onCommit = function(text, box)
+            local v = tonumber(text)
+            if v and v >= 1 and row.entry then row.entry.threshold = v end
+            box:Sync()   -- puts the old number back if that one wasn't usable
+            UpdateConsumablesDisplay()
+        end,
+    })
+    row.thresholdBox:SetPoint("RIGHT", row.plus, "LEFT", -6, 0)
+    row.minus = skin:CreateButton(row, { icon = "minus", height = 26, iconSize = 10, onClick = function() Step(-1) end })
+    row.minus:SetPoint("RIGHT", row.thresholdBox, "LEFT", -6, 0)
+
+    row.badge = skin:CreateBadge(row, 16)
+    row.count = skin:Text(row, "body", "text")
+    row.count:SetWordWrap(false)
+    row.count:SetPoint("LEFT", row.badge, "RIGHT", 6, 0)
+    row.name:SetPoint("LEFT", row.icon, "RIGHT", 8, 0)
+    row.name:SetPoint("RIGHT", row.badge, "LEFT", -8, 0)
+    return row
+end
+
+-- Render settings.trackedConsumables into a reusable row pool so repeated refreshes show/hide rows
+-- instead of leaking new frames. Safe to call any time.
 function UpdateConsumablesDisplay()
     local f = RCLConsumablesFrame
     if not f then return end
-    f.rows = f.rows or {}
+    f.Layout()
 
     local tracked = settings.trackedConsumables
-
-    -- Empty-state hint, created once and toggled with the list.
-    if not f.emptyText then
-        local et = f:CreateFontString(nil, "OVERLAY", "GameFontDisable")
-        et:SetPoint("CENTER", f, "CENTER", 0, 0)
-        et:SetWidth(340)
-        et:SetJustifyH("CENTER")
-        et:SetText("No consumables tracked yet. Use the Add from Bags or Add from Catalog buttons above, or /rcl track <itemID>.")
-        f.emptyText = et
-    end
-
-    if #tracked == 0 then
-        for _, row in ipairs(f.rows) do row:Hide() end
-        f.emptyText:Show()
-        return
-    end
-    f.emptyText:Hide()
-
-    local ROW_HEIGHT = 26
+    local width = f.list.scroll:GetWidth()
+    f.emptyText:SetShown(#tracked == 0)
+    f.holder:SetSize(width, math.max(1, #tracked * f.rowHeight))
 
     for i, entry in ipairs(tracked) do
         local row = f.rows[i]
         if not row then
-            row = CreateFrame("Frame", nil, f)
-            row:SetHeight(ROW_HEIGHT)
-            if i == 1 then
-                row:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -130)
-            else
-                row:SetPoint("TOPLEFT", f.rows[i - 1], "BOTTOMLEFT", 0, 0)
-            end
-            -- Stretch each row to the frame's right edge so widening the window widens the rows.
-            row:SetPoint("RIGHT", f, "RIGHT", -16, 0)
-
-            -- Hovering anywhere on the row (icon, name, or count) shows the item tooltip.
-            row:EnableMouse(true)
-            row:SetScript("OnEnter", function(self)
-                if self.entry then
-                    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-                    GameTooltip:SetItemByID(self.entry.id)
-                    GameTooltip:Show()
-                end
-            end)
-            row:SetScript("OnLeave", function() GameTooltip:Hide() end)
-
-            -- Item icon (far left).
-            row.icon = row:CreateTexture(nil, "ARTWORK")
-            row.icon:SetSize(20, 20)
-            row.icon:ClearAllPoints()
-            row.icon:SetPoint("LEFT", row, "LEFT", 30, 0)
-
-            -- Item name. Stretches between the icon and the count column; its cross-anchor to
-            -- row.count is set below, once that column has been created.
-            row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-            row.name:SetJustifyH("LEFT")
-            row.name:SetWordWrap(false)
-
-            -- Remove control (far right). Reads row.entry so the pooled handler always
-            -- targets whatever item this row currently shows.
-            row.remove = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-            row.remove:SetSize(24, 22)
-            row.remove:ClearAllPoints()
-            row.remove:SetPoint("LEFT", row, "LEFT", 0, 0)
-            row.remove:SetText("X")
-            row.remove:SetScript("OnClick", function()
-                if row.entry then
-                    UntrackConsumable(row.entry.id)
-                    UpdateConsumablesDisplay()
-                end
-            end)
-
-            -- Threshold stepper: [-] value [+], grouped just left of the remove control.
-            row.plus = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-            row.plus:SetSize(24, 22)
-            row.plus:ClearAllPoints()
-            row.plus:SetPoint("RIGHT", row, "RIGHT", 0, 0)
-            row.plus:SetText("+")
-            row.plus:SetScript("OnClick", function()
-                local e = row.entry
-                if e then
-                    e.threshold = (e.threshold or DEFAULT_CONSUMABLE_THRESHOLD) + 1
-                    UpdateConsumablesDisplay()
-                end
-            end)
-
-            -- Typeable threshold field, between the - and + buttons. The steppers still write
-            -- row.entry.threshold and refresh; this box also accepts a value typed directly.
-            row.thresholdBox = CreateFrame("EditBox", nil, row, "InputBoxTemplate")
-            row.thresholdBox:SetSize(40, 20)
-            row.thresholdBox:SetAutoFocus(false)
-            row.thresholdBox:SetNumeric(true)
-            row.thresholdBox:SetJustifyH("CENTER")
-            row.thresholdBox:SetMaxLetters(5)
-            row.thresholdBox:SetPoint("RIGHT", row.plus, "LEFT", -6, 0)
-            local function CommitThreshold(self)
-                local v = tonumber(self:GetText())
-                if not v or v < 1 then v = (row.entry and row.entry.threshold) or DEFAULT_CONSUMABLE_THRESHOLD end
-                if row.entry then row.entry.threshold = v end
-                self:ClearFocus()
-                UpdateConsumablesDisplay()
-            end
-            row.thresholdBox:SetScript("OnEnterPressed", CommitThreshold)
-            row.thresholdBox:SetScript("OnEditFocusLost", CommitThreshold)
-
-            row.minus = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-            row.minus:SetSize(24, 22)
-            row.minus:SetPoint("RIGHT", row.thresholdBox, "LEFT", -6, 0)
-            row.minus:SetText("-")
-            row.minus:SetScript("OnClick", function()
-                local e = row.entry
-                if e then
-                    e.threshold = math.max(1, (e.threshold or DEFAULT_CONSUMABLE_THRESHOLD) - 1)
-                    UpdateConsumablesDisplay()
-                end
-            end)
-
-            -- Current count: a fixed-width column anchored only on its right (to the stepper),
-            -- so the name absorbs the slack and grows when the frame is widened.
-            row.count = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-            row.count:SetWidth(90)
-            row.count:SetPoint("RIGHT", row.minus, "LEFT", -8, 0)
-            row.count:SetJustifyH("CENTER")
-
-            -- With the count column built, stretch the name between the icon and the count.
-            row.name:ClearAllPoints()
-            row.name:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
-            row.name:SetPoint("RIGHT", row.count, "LEFT", -8, 0)
-
+            row = CreateManagerRow(f)
             f.rows[i] = row
         end
-
+        -- Save a half-typed threshold to its own item before this row shows another one.
+        if row.entry ~= entry and row.thresholdBox:HasFocus() then row.thresholdBox:ClearFocus() end
         row.entry = entry
-        local threshold = entry.threshold or DEFAULT_CONSUMABLE_THRESHOLD
-        local count = ConsumableCount(entry.id)
-        local color = ConsumableColor(count, threshold)
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT", f.holder, "TOPLEFT", 0, -(i - 1) * f.rowHeight)
+        row:SetSize(width, f.rowHeight)
+        row.line:SetHeight(Theme.Pixels(row, 1))
+        row.thresholdBox:SetWidth(f.boxWidth)
+        row.badge:ClearAllPoints()
+        row.badge:SetPoint("LEFT", row, "RIGHT", -(12 + f.stepWidth + 12 + f.qtyWidth), 0)
 
+        local count = ConsumableCount(entry.id)
+        local status, word = ConsumableStatus(count, entry.threshold or DEFAULT_CONSUMABLE_THRESHOLD)
         local _, _, _, _, iconID = C_Item.GetItemInfoInstant(entry.id)
         row.icon:SetTexture(iconID or 134400)
         row.name:SetText(ConsumableName(entry.id))
-        row.thresholdBox:SetText(threshold)
-        -- ConsumableColor returns a |c color escape; wrap the count to apply it to the FontString.
-        row.count:SetText(color .. count .. "|r")
+        if not row.thresholdBox:HasFocus() then row.thresholdBox:Sync() end
+        row.badge:SetStatus(status)
+        row.count:SetText(count .. "  " .. skin:Wrap(status, word))
         row:Show()
     end
 
     -- Park any pooled rows left over from a previously longer list.
     for i = #tracked + 1, #f.rows do
+        f.rows[i].entry = nil
         f.rows[i]:Hide()
     end
+    f.list:SetContentHeight(#tracked * f.rowHeight)
 end
 
 -- Confirm + apply copying this character's tracked consumables from another character.
@@ -1658,9 +1470,9 @@ StaticPopupDialogs["RCL_COPY_CONSUMABLES"] = {
         if RCLConsumablesFrame and RCLConsumablesFrame:IsShown() then
             UpdateConsumablesDisplay()
         end
-        if frame and frame:IsShown() and settings.showConsumables and consumablesLabel then
-            local t = BuildConsumablesText()
-            if t then consumablesLabel:SetText(t) end
+        if frame:IsShown() then
+            UpdateConsumableRows()
+            LayoutLoadoutWindow()
         end
     end,
     timeout = 0,
@@ -1681,9 +1493,9 @@ itemInfoFrame:SetScript("OnEvent", function(_, _, itemID)
     if not (managerShown or displayShown) then return end
     if not FindTrackedIndex(itemID) then return end
     if managerShown then UpdateConsumablesDisplay() end
-    if displayShown and consumablesLabel then
-        local t = BuildConsumablesText()
-        if t then consumablesLabel:SetText(t) end
+    if displayShown then
+        UpdateConsumableRows()
+        LayoutLoadoutWindow()
     end
 end)
 
@@ -1701,7 +1513,6 @@ SlashCmdList["RCLLOADOUTS"] = function(msg)
         if optionsFrame:IsShown() then
             optionsFrame:Hide()
         else
-            UpdateOptionsDisplay()
             optionsFrame:Show()
         end
 

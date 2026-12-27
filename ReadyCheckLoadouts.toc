@@ -8,5 +8,9 @@
 ## Version: @project-version@
 
 
+Libs\LibStub\LibStub.lua
+Libs\IcehunterTheme-1.0\IcehunterTheme-1.0.lua
+Libs\IcehunterTheme-1.0\Widgets.lua
+
 ConsumableCatalog.lua
 ReadyCheckLoadouts.lua
